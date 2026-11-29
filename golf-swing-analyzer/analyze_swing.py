@@ -141,37 +141,63 @@ class Phases:
     notes: list = field(default_factory=list)
 
 
-def detect_phases(px: np.ndarray, fps: float, scale: float) -> Phases:
-    hands = (px[:, L_WR] + px[:, R_WR]) / 2
-    hy = hands[:, 1]
-    speed = np.linalg.norm(np.gradient(hands, axis=0), axis=1) * fps / scale  # Schulterbreiten/s
-    n = len(hy)
-    notes = []
+def detect_phases(px: np.ndarray, fps: float, scale: float = 1.0) -> Phases:
+    """Phasen aus der Handbahn relativ zum Körper (Hüftmitte, normiert auf Rumpflänge).
 
-    peak = int(np.argmax(speed))  # schnellste Hände ~ kurz vor/um den Treffmoment
-    # Top = höchster Punkt der Hände (kleinstes y) vor dem Geschwindigkeitsmaximum
-    top = int(np.argmin(hy[:peak])) if peak > 2 else int(np.argmin(hy))
-    # Ansprechen = letzter ruhiger Frame vor dem Rückschwung
-    still = speed < max(0.15 * speed.max(), 0.3)
-    address = 0
+    Körperbezogen, damit Gehen, Zoomen oder Kamerawackeln vor/nach dem Schwung
+    die Erkennung nicht stören.
+    """
+    hands = (px[:, L_WR] + px[:, R_WR]) / 2
+    hip = (px[:, L_HIP] + px[:, R_HIP]) / 2
+    sh = (px[:, L_SH] + px[:, R_SH]) / 2
+    torso = np.maximum(np.linalg.norm(sh - hip, axis=1), 1e-6)
+    rel = (hands - hip) / torso[:, None]          # y > 0: Hände unter der Hüfte
+    ry = rel[:, 1]
+    speed = np.linalg.norm(np.gradient(rel, axis=0), axis=1) * fps  # Rumpflängen/s
+    n = len(ry)
+    notes = []
+    s2 = int(2 * fps)
+
+    # Treffmoment-Kandidat: schnellste Hände in Hüfthöhe mit hohem Top kurz davor
+    best, impact0 = -1.0, int(np.argmax(speed))
+    for i in range(n):
+        lo = max(0, i - s2)
+        if ry[i] > 0.0 and i > lo and ry[lo:i].min() < -1.0 and speed[i] > best:
+            best, impact0 = speed[i], i
+    if best < 0:
+        notes.append("Kein klarer Schwung erkannt (Hände nie über Kopfhöhe) - Werte mit Vorsicht lesen.")
+    lo = max(0, impact0 - s2)
+    top = int(lo + np.argmin(ry[lo:impact0])) if impact0 > lo else 0
+
+    # Ansprechen: rückwärts vom Top bis die Hände wieder tief und ruhig sind
+    calm = max(0.15 * speed[lo:impact0 + 1].max(), 0.5)
+    address = None
     for i in range(top, -1, -1):
-        if still[i] and hy[i] > hy[top] + 0.5 * (hy.max() - hy[top]):
+        if ry[i] > 0.0 and speed[i] < calm:
             address = i
             break
-    else:
+    if address is None:
+        address = int(lo + np.argmax(ry[lo:top + 1]))
         notes.append("Kein ruhiger Ansprechmoment gefunden - Video startet evtl. mitten im Schwung.")
-    # Treffmoment = tiefster Handpunkt nach dem Top (bis kurz nach dem Speed-Peak),
-    # bevorzugt der Frame, an dem die Hände wieder auf Ansprechhöhe sind
-    end = min(n, peak + max(3, int(0.15 * fps)))
-    seg = np.arange(top + 1, end) if end > top + 1 else np.arange(top, n)
-    impact = int(seg[np.argmin(np.abs(hy[seg] - hy[address]))])
-    # Finish = Hände nach dem Treffmoment wieder hoch und zur Ruhe gekommen
-    after = np.arange(impact + 1, n)
+
+    # Treffmoment: erster Frame nach dem Top, an dem die Hände wieder auf Ansprechhöhe sind
+    impact = impact0
+    for i in range(top + 1, min(n, impact0 + int(0.3 * fps)) + 1):
+        if i < n and ry[i] >= ry[address] - 0.05:
+            impact = i
+            break
+
+    # Finish: nach dem Treffmoment Hände wieder hoch, dann zur Ruhe gekommen
+    hi = min(n, impact + s2)
+    after = np.arange(impact + 1, hi)
     finish = n - 1
     if len(after):
-        high = after[hy[after] < hy[address] - 0.5 * (hy[address] - hy[top])]
-        calm = [i for i in high if speed[i] < 0.25 * speed.max()]
-        finish = int(calm[0]) if calm else int(after[np.argmin(hy[after])])
+        peak_hi = int(after[np.argmin(ry[after])])
+        finish = peak_hi
+        for i in range(peak_hi, hi):
+            if speed[i] < 0.2 * speed[top:impact + 1].max():
+                finish = i
+                break
     if not (address < top < impact <= finish):
         notes.append("Phasenreihenfolge unplausibel - Werte mit Vorsicht lesen.")
     return Phases(address, top, impact, finish, notes)
@@ -327,7 +353,12 @@ def judge(m) -> list[tuple[str, str, str, str]]:
                 "Leicht gebeugte Knie (etwa 150-165°) geben Stabilität; zu tief gebeugt blockiert die Drehung."))
 
     r = m.get("rotation_est_deg")
-    if r:
+    if r and view == "dtl":
+        out.append(("Schulterdrehung am Top (Schätzung)",
+                    f"Schultern ≈{r['shoulder_turn_top']:.0f}°, Hüfte ≈{r['hip_turn_top']:.0f}°", "achtung",
+                    "Aus Down-the-Line ist die Drehung per Pose-Erkennung kaum messbar (Tiefe wird nur geschätzt). "
+                    "Für verlässliche Werte zusätzlich ein Face-On-Video aufnehmen."))
+    elif r:
         lvl = "ok" if r["shoulder_turn_top"] >= 75 else "achtung" if r["shoulder_turn_top"] >= 60 else "problem"
         out.append(("Schulterdrehung am Top (Schätzung)",
                     f"Schultern ≈{r['shoulder_turn_top']:.0f}°, Hüfte ≈{r['hip_turn_top']:.0f}°, X-Faktor ≈{r['x_factor_top']:.0f}°",
