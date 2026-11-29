@@ -162,7 +162,7 @@ def detect_phases(px: np.ndarray, fps: float, scale: float = 1.0) -> Phases:
     best, impact0 = -1.0, int(np.argmax(speed))
     for i in range(n):
         lo = max(0, i - s2)
-        if ry[i] > 0.0 and i > lo and ry[lo:i].min() < -1.0 and speed[i] > best:
+        if ry[i] > -0.3 and i > lo and ry[lo:i].min() < -1.0 and speed[i] > best:
             best, impact0 = speed[i], i
     if best < 0:
         notes.append("Kein klarer Schwung erkannt (Hände nie über Kopfhöhe) - Werte mit Vorsicht lesen.")
@@ -173,7 +173,7 @@ def detect_phases(px: np.ndarray, fps: float, scale: float = 1.0) -> Phases:
     calm = max(0.15 * speed[lo:impact0 + 1].max(), 0.5)
     address = None
     for i in range(top, -1, -1):
-        if ry[i] > 0.0 and speed[i] < calm:
+        if ry[i] > -0.3 and speed[i] < calm:
             address = i
             break
     if address is None:
