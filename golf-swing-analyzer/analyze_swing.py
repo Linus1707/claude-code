@@ -170,7 +170,8 @@ def detect_phases(px: np.ndarray, fps: float, scale: float = 1.0) -> Phases:
     top = int(lo + np.argmin(ry[lo:impact0])) if impact0 > lo else 0
 
     # Ansprechen: rückwärts vom Top bis die Hände wieder tief und ruhig sind
-    calm = max(0.15 * speed[lo:impact0 + 1].max(), 0.5)
+    # streng: auch eine langsame Ausholbewegung zählt schon zum Rückschwung
+    calm = max(0.05 * speed[lo:impact0 + 1].max(), 0.3)
     address = None
     for i in range(top, -1, -1):
         if ry[i] > -0.3 and speed[i] < calm:
@@ -204,7 +205,18 @@ def detect_phases(px: np.ndarray, fps: float, scale: float = 1.0) -> Phases:
 
 
 # ------------------------------------------------------------------- Metriken
-def detect_view(px_addr) -> str:
+def detect_view(px_addr, world_addr=None) -> str:
+    """Face-On, wenn Schulter- und Hüftlinie beim Ansprechen eher parallel zur Bildebene liegen.
+
+    Nutzt die geschätzte 3D-Tiefe (robust auch bei schräger Kamera); ohne 3D-Daten
+    Rückfall auf das Verhältnis Schulterbreite zu Rumpflänge im Bild.
+    """
+    if world_addr is not None and not np.isnan(world_addr).any():
+        angs = []
+        for a, b in ((L_SH, R_SH), (L_HIP, R_HIP)):
+            d = world_addr[b] - world_addr[a]
+            angs.append(np.degrees(np.arctan2(abs(d[2]), abs(d[0]))))  # 0° = parallel zur Bildebene
+        return "face-on" if np.mean(angs) < 45 else "dtl"
     sh_w = abs(px_addr[L_SH][0] - px_addr[R_SH][0])
     torso = abs((px_addr[L_SH][1] + px_addr[R_SH][1]) / 2 - (px_addr[L_HIP][1] + px_addr[R_HIP][1]) / 2)
     return "face-on" if sh_w > 0.45 * torso else "dtl"
@@ -513,7 +525,7 @@ def main():
 
     scale = float(np.nanmedian(np.linalg.norm(px[:, L_SH] - px[:, R_SH], axis=1))) or 1.0
     ph = detect_phases(px, fps, scale)
-    view = detect_view(px[ph.address]) if a.view == "auto" else a.view
+    view = detect_view(px[ph.address], world[ph.address]) if a.view == "auto" else a.view
     m = compute_metrics(px, world, ph, fps, view, a.hand)
     findings = judge(m)
     write_outputs(out, frames, px_raw, px, vis, fps, ph, m, findings)
